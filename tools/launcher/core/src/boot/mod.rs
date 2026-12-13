@@ -86,6 +86,26 @@ fn launcher_said(st: &Path) -> String {
     lines[lines.len().saturating_sub(3)..].join(" / ")
 }
 
+/// A quiet five seconds also occurs between targets of a test run, or while the host
+/// installs an app. Respect a live hold on this phone, including a pool reset. Keep the
+/// existing five-minute bound so a long lease cannot starve image repair.
+fn wait_for_aot_idle(usage: impl Fn() -> Option<u64>, held: impl Fn() -> bool, wait: impl Fn()) {
+    for _ in 0..60 {
+        let Some(before) = usage() else {
+            // Without a scope the hold is still meaningful. An unheld phone need not wait.
+            if !held() {
+                return;
+            }
+            wait();
+            continue;
+        };
+        wait();
+        if usage().unwrap_or(before).saturating_sub(before) < 2_500_000 && !held() {
+            return;
+        }
+    }
+}
+
 /// The container's launcher (`darling shell` under `timeout`) has started the phone's launchd_sim: Ok. It is gone with
 /// none started, or none appeared within `first_s`, or the phone is not up within `limit_s`: Err (why). Darling's
 /// launcher gives up a minute in when the container's shellspawn never comes up ("Timed out waiting for shellspawn
@@ -995,13 +1015,8 @@ impl Boot {
             // middle of any app opened ~1.5 min after boot
             let stat = container::darlingserver(&prefix).and_then(|d| Proc(d).cgroup()).map(|cg| format!("/sys/fs/cgroup{cg}/cpu.stat"));
             let usage = || stat.as_ref().and_then(|s| std::fs::read_to_string(s).ok()?.lines().find_map(|l| l.strip_prefix("usage_usec ")?.trim().parse::<u64>().ok()));
-            for _ in 0..60 {
-                let Some(u0) = usage() else { break };
-                std::thread::sleep(Duration::from_secs(5));
-                if usage().unwrap_or(u0).saturating_sub(u0) < 2_500_000 {
-                    break;
-                }
-            }
+            let held = || crate::queue::get(&dev).is_some_and(|h| h.slot(crate::limits::now()));
+            wait_for_aot_idle(usage, held, || std::thread::sleep(Duration::from_secs(5)));
             if jc.join("aot").is_dir() {
                 let f = jc.join("aot/resident.txt");
                 let sock = format!("__mldr_sockpath={}/.darlingserver.sock", prefix.display());
@@ -1437,5 +1452,29 @@ mod tests {
         let exec_pos = body.find("exec \"/Volumes/SystemRoot").expect("simhost exec missing");
         assert!(link_pos < exec_pos);
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn aot_waits_through_quiet_windows_on_a_held_phone() {
+        use std::cell::Cell;
+        let ticks = Cell::new(0);
+        let wait = || ticks.set(ticks.get() + 1);
+        // Two quiet windows during a lease. The first window after release is busy.
+        let usage = || Some(if ticks.get() < 3 { 0 } else { 2_500_000 });
+        wait_for_aot_idle(usage, || ticks.get() < 3, wait);
+        assert_eq!(ticks.get(), 4);
+
+        ticks.set(0);
+        wait_for_aot_idle(|| None, || ticks.get() < 2, wait);
+        assert_eq!(ticks.get(), 2);
+        wait_for_aot_idle(|| None, || false, wait);
+        assert_eq!(ticks.get(), 2);
+
+        ticks.set(0);
+        wait_for_aot_idle(|| Some(0), || true, wait);
+        assert_eq!(ticks.get(), 60);
+        ticks.set(0);
+        wait_for_aot_idle(|| Some(ticks.get() * 3_000_000), || panic!("busy sample should skip queue lookup"), wait);
+        assert_eq!(ticks.get(), 60);
     }
 }
