@@ -61,7 +61,18 @@ pub struct Profile {
 
 impl Profile {
     pub fn enabled(&self, id: &str) -> bool {
-        self.features.get(id).copied().unwrap_or_else(|| defs().features.iter().find(|f| f.id == id).is_some_and(|f| f.default))
+        self.features.get(id).copied().unwrap_or_else(|| self.missing(id, std::env::var("X86SIM_INHERIT_LEAN").as_deref() == Ok("1")))
+    }
+
+    /// A pre-#308 lean or minimal template has the original four switches
+    /// off but no entries for these three services. Opt in without rewriting
+    /// the template or any clone. Explicit switches always win.
+    fn missing(&self, id: &str, inherit_lean: bool) -> bool {
+        let lean = ["wallpaper", "spotlight", "siri", "widgets"];
+        if inherit_lean && matches!(id, "homekit" | "gamecenter" | "marketplace") && lean.iter().all(|key| self.features.get(*key) == Some(&false)) {
+            return false;
+        }
+        defs().features.iter().find(|f| f.id == id).is_some_and(|f| f.default)
     }
 }
 
@@ -157,4 +168,31 @@ pub fn list(device: &Path) -> Vec<FeatureState> {
             when: f.when.clone(),
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn older_lean_profiles_can_inherit_new_service_defaults_without_a_rewrite() {
+        let mut p = Profile::default();
+        for id in ["homekit", "gamecenter", "marketplace"] {
+            assert!(p.missing(id, true));
+        }
+        for id in ["wallpaper", "spotlight", "siri", "widgets"] {
+            p.features.insert(id.into(), false);
+        }
+        for id in ["homekit", "gamecenter", "marketplace"] {
+            assert!(p.missing(id, false));
+            assert!(!p.missing(id, true));
+            assert!(!p.features.contains_key(id));
+        }
+        assert!(p.missing("keyboard", true));
+        assert!(p.missing("xctest", true));
+        p.features.insert("marketplace".into(), true);
+        assert!(p.enabled("marketplace"));
+        p.features.insert("widgets".into(), true);
+        assert!(p.missing("homekit", true));
+    }
 }
