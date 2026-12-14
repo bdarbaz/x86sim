@@ -987,6 +987,7 @@ impl Boot {
             warn!("NO AOT IMAGE for this phone's processes: {w}");
         }
         let (dev, st, prefix, jc, env) = (dev.to_path_buf(), st.to_path_buf(), prefix.to_path_buf(), jc.to_path_buf(), self.cfg.env.clone());
+        let defer_pool = self.cfg.var("X86SIM_AOT_DEFER_POOL") == "1";
         let au = self.cfg.or("X86SIM_AOT_AUTOUPDATE", "translator");
         Some(std::thread::spawn(move || {
             std::thread::sleep(Duration::from_secs(90));
@@ -1012,17 +1013,39 @@ impl Boot {
                     let _ = std::fs::rename(&tmp, &f);
                 }
             }
+            // Long runs can outlast the CPU idle probe. A new lease can
+            // also start between maintain, status and the optional rebuild.
+            let ready = || {
+                !defer_pool || wait_for_aot_pool(
+                    || crate::queue::get(&dev).is_some_and(|h| !h.pool.is_empty() && h.slot(crate::limits::now())),
+                    || {
+                        let pid = proc::pidfile(&crate::instance::home_marker(&dev))?;
+                        let start = crate::limits::proc_start(i64::from(pid))?;
+                        proc::is(pid, "launchd_sim").then_some((pid, start))
+                    },
+                    || std::thread::sleep(Duration::from_secs(5)),
+                )
+            };
             let run = |args: &[&str], log: &str| {
                 let Ok(out) = std::fs::File::create(st.join(log)) else { return };
                 let mut c = Command::new("nice");
                 c.args(["-n", "19", "ionice", "-c", "3"]).arg(&aot).arg("aot").arg("--jc").arg(&jc).arg("--device").arg(&dev).args(args);
                 let _ = c.env_clear().envs(&env).stdin(Stdio::null()).stdout(out.try_clone().expect("log")).stderr(out).status();
             };
+            if !ready() {
+                return;
+            }
             run(&["maintain"], "aot-maintain.log");
+            if !ready() {
+                return;
+            }
             run(&["status"], "aot-status.txt");
             let status = std::fs::read_to_string(st.join("aot-status.txt")).unwrap_or_default();
             let stale = status.lines().any(|l| (l.starts_with("image ") && l.ends_with("(missing)")) || l.contains("[translator update") || l.starts_with("warning: the image holds"));
             if (au == "1" && status.contains("need rebuilding")) || (au == "translator" && stale) {
+                if !ready() {
+                    return;
+                }
                 run(&["update", "--workers", "2"], "aot-update.log");
             }
         }))
@@ -1066,6 +1089,24 @@ impl Boot {
                 warn!("{err}");
             }
         })
+    }
+}
+
+/// Wait only while this pool phone is taken or resetting. A stopped
+/// phone, a replacement boot or a reused pid ends the old boot's work.
+fn wait_for_aot_pool(held: impl Fn() -> bool, boot: impl Fn() -> Option<(u32, i64)>, wait: impl Fn()) -> bool {
+    if !held() {
+        return true;
+    }
+    let Some(id) = boot() else { return false };
+    loop {
+        wait();
+        if boot() != Some(id) {
+            return false;
+        }
+        if !held() {
+            return true;
+        }
     }
 }
 
@@ -1272,6 +1313,24 @@ mod tests {
             m.get() > 1
         };
         assert_eq!(await_launch(&late, &|| false, 0.0, 60.0, ms), Ok(()));
+    }
+
+    #[test]
+    fn long_pool_runs_defer_upkeep_only_on_the_same_boot() {
+        use std::cell::Cell;
+        let ticks = Cell::new(0);
+        let wait = || ticks.set(ticks.get() + 1);
+        assert!(wait_for_aot_pool(|| false, || panic!("free phone"), wait));
+        assert!(!wait_for_aot_pool(|| true, || None, wait));
+        assert_eq!(ticks.get(), 0);
+        assert!(wait_for_aot_pool(|| ticks.get() < 75, || Some((12, 1234)), wait));
+        assert_eq!(ticks.get(), 75);
+        for next in [None, Some((12, 4321)), Some((13, 1234))] {
+            ticks.set(0);
+            let boot = || if ticks.get() == 0 { Some((12, 1234)) } else { next };
+            assert!(!wait_for_aot_pool(|| ticks.get() == 0, boot, wait));
+            assert_eq!(ticks.get(), 1);
+        }
     }
 
     #[test]
